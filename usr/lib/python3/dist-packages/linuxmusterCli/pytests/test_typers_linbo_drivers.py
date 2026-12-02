@@ -88,7 +88,7 @@ def test_drivers_is_a_subcommand_of_linbo(runner):
     result = runner.invoke(linbo.app, ["drivers", "--help"])
 
     assert result.exit_code == 0
-    for command in ("models", "profiles", "show", "create", "match", "assign", "unassign", "delete"):
+    for command in ("models", "profiles", "show", "status", "create", "match", "assign", "unassign", "delete"):
         assert command in result.output
 
 
@@ -493,3 +493,119 @@ def test_broken_image_conf_is_reported_not_raised(runner, drivers, real_images):
         assert expected in result.output.splitlines()
         assert "hp-840: Invalid image.conf for driver profile hp-840" in result.output
     assert "dell-7010;Dell Inc.;OptiPlex;-" in runner.invoke(linbo_drivers.app, ["profiles"]).output
+
+
+# --- status -------------------------------------------------------------------
+# The real LinboDriverStatusManager reads status files from a temporary log
+# directory; only devices.csv is faked.
+
+
+def status_line(image="win11", timestamp="202612021430", **fields):
+    values = {"format": "1", "result": "staged", "profiles": "hp-840", "inf": "3", "install": "task", "rc": "0"}
+    values.update(fields)
+    return f"{timestamp} drivers: {image} " + " ".join(f"{k}={v}" for k, v in values.items())
+
+
+@pytest.fixture
+def status_dir(monkeypatch, tmp_path):
+    import linuxmusterTools.linbo.driver_status as status_module
+    from linuxmusterTools.linbo import LinboDriverStatusManager
+
+    log_dir = tmp_path / "log"
+    log_dir.mkdir()
+    # Not in alphabetical order, like a devices.csv sorted by room.
+    clients = [{"hostname": "pc02"}, {"hostname": "pc01"}, {"hostname": "pc03"}]
+
+    class FakeDevices:
+        def __init__(self, school):
+            pass
+
+        def get_clients(self):
+            return clients
+
+        def get_client(self, hostname):
+            return next((c for c in clients if c["hostname"] == hostname), None)
+
+    monkeypatch.setattr(status_module, "Devices", FakeDevices)
+    monkeypatch.setattr(
+        linbo_drivers,
+        "LinboDriverStatusManager",
+        lambda school: LinboDriverStatusManager(school=school, status_dir=log_dir),
+    )
+    return log_dir
+
+
+class TestStatus:
+
+    def test_lists_each_client_and_image(self, runner, status_dir):
+        (status_dir / "pc02_drivers.status").write_text(
+            status_line("win11", profiles="lenovo-21l4,hp-840", inf="12") + "\n"
+            + status_line("win10", result="no-match", profiles="-", inf="0", install="-") + "\n"
+        )
+        (status_dir / "pc01_drivers.status").write_text(status_line(result="failed", install="none", rc="1") + "\n")
+        (status_dir / "pc01_image.status").write_text('202612021500 applied: win11.qcow2 "202601010000"\n')
+        state.format = state.csv = True
+
+        result = runner.invoke(linbo_drivers.app, ["status"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == [
+            "Host;Image;Synced;Result;Profiles;INF;Install;RC;Current",
+            "pc01;win11;2026-12-02 14:30;failed;hp-840;3;none;1;no",
+            "pc02;win10;2026-12-02 14:30;no-match;-;0;-;0;?",
+            "pc02;win11;2026-12-02 14:30;staged;lenovo-21l4, hp-840;12;task;0;?",
+        ]
+
+    def test_one_host(self, runner, status_dir):
+        (status_dir / "pc01_drivers.status").write_text(status_line() + "\n")
+        (status_dir / "pc02_drivers.status").write_text(status_line() + "\n")
+        state.format = state.csv = True
+
+        result = runner.invoke(linbo_drivers.app, ["status", "pc02"])
+
+        assert result.exit_code == 0, result.output
+        assert [line.split(";")[0] for line in result.output.splitlines()] == ["Host", "pc02"]
+
+    def test_explains_an_empty_table(self, runner, status_dir):
+        result = runner.invoke(linbo_drivers.app, ["status"])
+        assert result.exit_code == 0
+        assert "No client has reported a driver status yet." in result.output
+
+        result = runner.invoke(linbo_drivers.app, ["status", "pc03"])
+        assert result.exit_code == 0
+        assert "pc03 has not reported a driver status yet." in result.output
+
+    def test_explains_entries_that_are_no_longer_current(self, runner, status_dir):
+        (status_dir / "pc01_drivers.status").write_text(status_line() + "\n")
+        (status_dir / "pc01_image.status").write_text('202612021500 applied: win11.qcow2 "202601010000"\n')
+
+        result = runner.invoke(linbo_drivers.app, ["status"])
+
+        assert result.exit_code == 0
+        assert "Current = no: the client has synced the image again since" in result.output
+
+    def test_no_hints_in_csv_or_raw_output(self, runner, status_dir):
+        (status_dir / "pc01_drivers.status").write_text(status_line() + "\n")
+        (status_dir / "pc01_image.status").write_text('202612021500 applied: win11.qcow2 "202601010000"\n')
+        state.format = state.raw = True
+
+        result = runner.invoke(linbo_drivers.app, ["status"])
+
+        assert "Current = no" not in result.output
+        assert len(result.output.splitlines()) == 2
+
+    def test_unknown_host_fails(self, runner, status_dir):
+        result = runner.invoke(linbo_drivers.app, ["status", "pc99"])
+
+        assert result.exit_code == 1
+        assert "pc99 is not a LINBO client of default-school." in result.output
+
+    @pytest.mark.parametrize("args, message", [
+        (["status", "../pc01"], "Invalid hostname: ../pc01"),
+        (["status", "--school", "../etc"], "Invalid school name: ../etc"),
+    ])
+    def test_invalid_names_fail(self, runner, status_dir, args, message):
+        result = runner.invoke(linbo_drivers.app, args)
+
+        assert result.exit_code == 1
+        assert message in result.output

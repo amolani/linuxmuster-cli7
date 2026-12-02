@@ -6,6 +6,7 @@ from rich.table import Table
 from linuxmusterTools.linbo import (
     DriverProfileExistsError,
     LinboDriverManager,
+    LinboDriverStatusManager,
     LinboHardwareInventoryManager,
     LinboImageManager,
     profile_matches,
@@ -179,6 +180,76 @@ def show(
         table.add_row(*row)
 
     _print_table(table, rows)
+
+
+def _synced(timestamp):
+    """Format a LINBO timestamp (YYYYmmddHHMM, server time) for display."""
+
+    return f"{timestamp[:4]}-{timestamp[4:6]}-{timestamp[6:8]} {timestamp[8:10]}:{timestamp[10:12]}"
+
+
+def _status_style(entry):
+    if entry["result"] == "failed" or entry["rc"] != 0 or (entry["result"] == "staged" and entry["install"] == "none"):
+        return "red"
+    if entry["result"] in ("no-match", "no-inf", "not-windows") or entry["current"] is False:
+        return "yellow"
+    return None
+
+
+@app.command(help="Show what each client reported about its drivers at its last sync of an image with driver profiles.")
+def status(
+        host: Annotated[str, typer.Argument(help="Only this client")] = '',
+        school: SchoolOption = 'default-school',
+        ):
+    try:
+        manager = LinboDriverStatusManager(school=school)
+        if host:
+            entries = manager.get(host)
+            if entries is None:
+                _fail(f"{host} is not a LINBO client of {school}.")
+        else:
+            entries = manager.list()
+    except ValueError as e:
+        _fail(str(e))
+
+    table = Table(show_lines=True)
+    table.add_column("Host", style="green")
+    table.add_column("Image", style="cyan")
+    table.add_column("Synced", style="cyan")
+    table.add_column("Result")
+    table.add_column("Profiles", style="bright_magenta")
+    table.add_column("INF", style="cyan")
+    table.add_column("Install", style="cyan")
+    table.add_column("RC", style="cyan")
+    table.add_column("Current", style="cyan")
+
+    data = [[c.header for c in table.columns]]
+    for entry in sorted(entries, key=lambda e: (e["hostname"].casefold(), e["image"])):
+        current = {True: "yes", False: "no", None: "?"}[entry["current"]]
+        row = [
+            entry["hostname"],
+            entry["image"],
+            _synced(entry["timestamp"]),
+            entry["result"],
+            ", ".join(entry["profiles"]) or "-",
+            str(entry["infCount"]),
+            entry["install"] or "-",
+            str(entry["rc"]),
+            current,
+        ]
+        style = _status_style(entry)
+        table.add_row(*row, style=style)
+        data.append(row)
+
+    _print_table(table, data)
+
+    if not state.format and not entries:
+        if host:
+            typer.echo(f"{host} has not reported a driver status yet.")
+        else:
+            typer.echo("No client has reported a driver status yet. LINBO reports it after syncing an image with driver profiles.")
+    if not state.format and any(entry["current"] is False for entry in entries):
+        typer.secho("Current = no: the client has synced the image again since, without reporting its drivers (older LINBO or no driver hook).", fg=typer.colors.YELLOW)
 
 
 @app.command(help="Create a driver profile, from a client's hardware inventory or from a given vendor and product.")
