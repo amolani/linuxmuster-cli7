@@ -188,15 +188,35 @@ def _synced(timestamp):
     return f"{timestamp[:4]}-{timestamp[4:6]}-{timestamp[6:8]} {timestamp[8:10]}:{timestamp[10:12]}"
 
 
+def _windows_label(windows):
+    """Format how the driver installation ended in Windows."""
+
+    if windows is None:
+        return "-"
+    if windows["result"] == "failed" and windows["rc"] is not None:
+        return f"failed ({windows['rc']})"
+    return windows["result"]
+
+
 def _status_style(entry):
-    if entry["result"] == "failed" or entry["rc"] != 0 or (entry["result"] == "staged" and entry["install"] == "none"):
+    windows = (entry.get("windows") or {}).get("result")
+    if (
+        entry["result"] == "failed"
+        or entry["rc"] != 0
+        or (entry["result"] == "staged" and entry["install"] == "none")
+        or windows == "failed"
+    ):
         return "red"
-    if entry["result"] in ("no-match", "no-inf", "not-windows") or entry["current"] is False:
+    if (
+        entry["result"] in ("no-match", "no-inf", "not-windows")
+        or entry["current"] is False
+        or windows == "not-run"
+    ):
         return "yellow"
     return None
 
 
-@app.command(help="Show what each client reported about its drivers at its last sync of an image with driver profiles.")
+@app.command(help="Show what each client reported about its drivers at its last sync of an image with driver profiles. Windows is how the installation of the drivers staged before ended in Windows, read at the following sync.")
 def status(
         host: Annotated[str, typer.Argument(help="Only this client")] = '',
         school: SchoolOption = 'default-school',
@@ -220,6 +240,7 @@ def status(
     table.add_column("Profiles", style="bright_magenta")
     table.add_column("INF", style="cyan")
     table.add_column("Install", style="cyan")
+    table.add_column("Windows", style="cyan")
     table.add_column("RC", style="cyan")
     table.add_column("Current", style="cyan")
 
@@ -234,6 +255,7 @@ def status(
             ", ".join(entry["profiles"]) or "-",
             str(entry["infCount"]),
             entry["install"] or "-",
+            _windows_label(entry.get("windows")),
             str(entry["rc"]),
             current,
         ]
@@ -248,6 +270,8 @@ def status(
             typer.echo(f"{host} has not reported a driver status yet.")
         else:
             typer.echo("No client has reported a driver status yet. LINBO reports it after syncing an image with driver profiles.")
+    if not state.format and any((entry.get("windows") or {}).get("result") == "not-run" for entry in entries):
+        typer.secho("Windows = not-run: the installer did not finish before the next sync. Windows was not started, the RunOnce fallback found no administrator logon, or the startup task refused to run it.", fg=typer.colors.YELLOW)
     if not state.format and any(entry["current"] is False for entry in entries):
         typer.secho("Current = no: the client has synced the image again since, without reporting its drivers (older LINBO or no driver hook).", fg=typer.colors.YELLOW)
 

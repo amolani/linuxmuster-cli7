@@ -550,11 +550,65 @@ class TestStatus:
 
         assert result.exit_code == 0, result.output
         assert result.output.splitlines() == [
-            "Host;Image;Synced;Result;Profiles;INF;Install;RC;Current",
-            "pc01;win11;2026-12-02 14:30;failed;hp-840;3;none;1;no",
-            "pc02;win10;2026-12-02 14:30;no-match;-;0;-;0;?",
-            "pc02;win11;2026-12-02 14:30;staged;lenovo-21l4, hp-840;12;task;0;?",
+            "Host;Image;Synced;Result;Profiles;INF;Install;Windows;RC;Current",
+            "pc01;win11;2026-12-02 14:30;failed;hp-840;3;none;-;1;no",
+            "pc02;win10;2026-12-02 14:30;no-match;-;0;-;-;0;?",
+            "pc02;win11;2026-12-02 14:30;staged;lenovo-21l4, hp-840;12;task;-;0;?",
         ]
+
+    @pytest.mark.parametrize("install, expected", [
+        ("result=installed rc=0", "installed"),
+        ("result=no-change rc=259", "no-change"),
+        ("result=failed rc=5", "failed (5)"),
+        ("result=failed rc=-", "failed"),
+        ("result=not-run rc=-", "not-run"),
+    ])
+    def test_shows_how_the_installation_ended_in_windows(self, runner, status_dir, install, expected):
+        (status_dir / "pc01_drivers.status").write_text(status_line(token="bbb") + "\n")
+        (status_dir / "pc01_drivers-install.status").write_text(
+            f"202612021400 install: win11 format=1 token=aaa {install}\n"
+        )
+        state.format = state.csv = True
+
+        result = runner.invoke(linbo_drivers.app, ["status", "pc01"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines()[1].split(";")[7] == expected
+
+    def test_explains_installations_that_did_not_run(self, runner, status_dir):
+        (status_dir / "pc01_drivers.status").write_text(status_line() + "\n")
+        (status_dir / "pc01_drivers-install.status").write_text(
+            "202612021400 install: win11 format=1 token=aaa result=not-run rc=-\n"
+        )
+
+        result = runner.invoke(linbo_drivers.app, ["status"])
+
+        assert "Windows = not-run: the installer did not finish before the next sync." in result.output
+
+        state.format = state.csv = True
+        assert "Windows = not-run" not in runner.invoke(linbo_drivers.app, ["status"]).output
+
+    def test_works_with_tools_without_the_windows_result(self, runner, monkeypatch):
+        # A linuxmuster-tools release before linbo_driverresult has no "windows".
+        entry = {
+            "hostname": "pc01", "image": "win11", "timestamp": "202612021430", "result": "staged",
+            "profiles": ["hp-840"], "infCount": 3, "install": "task", "rc": 0, "current": True,
+        }
+
+        class OldManager:
+            def __init__(self, school):
+                pass
+
+            def list(self):
+                return [entry]
+
+        monkeypatch.setattr(linbo_drivers, "LinboDriverStatusManager", OldManager)
+        state.format = state.csv = True
+
+        result = runner.invoke(linbo_drivers.app, ["status"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines()[1] == "pc01;win11;2026-12-02 14:30;staged;hp-840;3;task;-;0;yes"
 
     def test_one_host(self, runner, status_dir):
         (status_dir / "pc01_drivers.status").write_text(status_line() + "\n")
